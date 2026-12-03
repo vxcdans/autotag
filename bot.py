@@ -1,23 +1,14 @@
-from database import *
 import os
-from config import *
-from pyrogram import Client, filters
-from pyrogram.types import Message
-from tagall import setup as tagall_setup
-
 import shutil
 import asyncio
 from datetime import datetime, timedelta
 
-
-DB_PATH = "tagall.db"
-
-
-# ====== IMPORT DATABASE ======
-from database import (
-    save_message_map,
-    get_user_by_admin_message
-)
+from config import API_ID, API_HASH, BOT_TOKEN, OWNER_ID, DB_PATH
+import database
+from database import save_message_map, get_user_by_admin_message
+from pyrogram import Client, filters
+from pyrogram.types import Message
+from tagall import setup as tagall_setup
 
 app = Client(
     "livegram_bot",
@@ -26,14 +17,49 @@ app = Client(
     bot_token=BOT_TOKEN
 )
 
-# ====== LOAD TAGALL MODULE ======
 tagall_setup(app)
 print("Module TagAll Loaded.")
 
+def is_owner(message: Message) -> bool:
+    return getattr(message.from_user, "id", None) == OWNER_ID
+
+def get_livechat_destination():
+    return database.get_livechat_destination()
 
 # ============================
-# /start
+# /setgc - pilih grup target Tagall
 # ============================
+@app.on_message(filters.command("setgc") & filters.group)
+async def set_tagall_group(_, message: Message):
+    if not is_owner(message):
+        return await message.reply("⛔ Hanya owner bot yang dapat mengatur target Tagall.")
+    database.set_tagall_group_id(message.chat.id)
+    database.add_group(message.chat.id, message.chat.title or "")
+    await message.reply(
+        "✅ Grup ini sekarang menjadi target Tagall.\n"
+        f"Group ID: `{message.chat.id}`\n"
+        "Pengaturan tersimpan dan tetap berlaku setelah bot restart."
+    )
+
+# ============================
+# /setp - pilih grup + topic LiveChat
+# ============================
+@app.on_message(filters.command("setp") & filters.group)
+async def set_livechat_topic(_, message: Message):
+    if not is_owner(message):
+        return await message.reply("⛔ Hanya owner bot yang dapat mengatur tujuan LiveChat.")
+    if not message.is_topic_message or not message.message_thread_id:
+        return await message.reply(
+            "⚠️ Jalankan /setp di dalam topic forum yang akan digunakan untuk LiveChat."
+        )
+    database.set_livechat_destination(message.chat.id, message.message_thread_id)
+    await message.reply(
+        "✅ Tujuan LiveChat berhasil diatur.\n"
+        f"Group ID: `{message.chat.id}`\n"
+        f"Topic ID: `{message.message_thread_id}`\n"
+        "Pesan pengguna dan balasan admin akan menggunakan topic ini."
+    )
+
 @app.on_message(filters.private & filters.command("start"))
 async def start_command(_, message: Message):
     await message.reply(
@@ -43,11 +69,14 @@ async def start_command(_, message: Message):
     )
 
 # ============================
-# User mengirim pesan
+# User mengirim pesan -> topic LiveChat tersimpan
 # ============================
 @app.on_message(filters.private & ~filters.command(["start"]))
 async def handle_user_message(_, message: Message):
     user = message.from_user
+    group_id, topic_id = get_livechat_destination()
+    if group_id is None or topic_id is None:
+        return await message.reply("⚠️ LiveChat belum dikonfigurasi oleh owner.")
 
     caption = (
         f"📩 Pesan dari:\n"
@@ -57,224 +86,146 @@ async def handle_user_message(_, message: Message):
 
     sent = None
     try:
-        # === kirim sesuai tipe ===
         if message.photo:
             sent = await app.send_photo(
-                ADMIN_GROUP_ID,
-                message.photo.file_id,
+                group_id, message.photo.file_id,
                 caption=caption + (message.caption or ""),
-                message_thread_id=TOPIC_ID
+                message_thread_id=topic_id
             )
-
         elif message.video:
             sent = await app.send_video(
-                ADMIN_GROUP_ID,
-                message.video.file_id,
+                group_id, message.video.file_id,
                 caption=caption + (message.caption or ""),
-                message_thread_id=TOPIC_ID
+                message_thread_id=topic_id
             )
-
         elif message.voice:
             sent = await app.send_voice(
-                ADMIN_GROUP_ID,
-                message.voice.file_id,
+                group_id, message.voice.file_id,
                 caption=caption + (message.caption or ""),
-                message_thread_id=TOPIC_ID
+                message_thread_id=topic_id
             )
-
         elif message.audio:
             sent = await app.send_audio(
-                ADMIN_GROUP_ID,
-                message.audio.file_id,
+                group_id, message.audio.file_id,
                 caption=caption + (message.caption or ""),
-                message_thread_id=TOPIC_ID
+                message_thread_id=topic_id
             )
-
         elif message.document:
             sent = await app.send_document(
-                ADMIN_GROUP_ID,
-                message.document.file_id,
+                group_id, message.document.file_id,
                 caption=caption + (message.caption or ""),
-                message_thread_id=TOPIC_ID
+                message_thread_id=topic_id
             )
-
         elif message.animation:
             sent = await app.send_animation(
-                ADMIN_GROUP_ID,
-                message.animation.file_id,
+                group_id, message.animation.file_id,
                 caption=caption + (message.caption or ""),
-                message_thread_id=TOPIC_ID
+                message_thread_id=topic_id
             )
-
         elif message.sticker:
-            if getattr(message.sticker, "is_premium", False):
-                return await message.reply("❗ Stiker premium tidak bisa dikirim ke admin.")
-
             sent = await app.send_sticker(
-                ADMIN_GROUP_ID,
-                message.sticker.file_id,
-                message_thread_id=TOPIC_ID
+                group_id, message.sticker.file_id,
+                message_thread_id=topic_id
             )
-
         elif message.text:
             sent = await app.send_message(
-                ADMIN_GROUP_ID,
-                caption + message.text,
-                message_thread_id=TOPIC_ID
+                group_id, caption + message.text,
+                message_thread_id=topic_id
             )
-
         else:
             return await message.reply("❗ Jenis pesan ini belum didukung.")
 
-        # === SIMPAN KE DATABASE ===
         save_message_map(sent.id, user.id)
-
         await message.reply("📨 Pesanmu telah dikirim ke admin. Tunggu balasannya ya!")
-
-    except Exception as e:
-        print("ERROR:", e)
-        await message.reply(f"❗ Gagal mengirim ke admin.\n{e}")
+    except Exception as error:
+        print("ERROR:", error)
+        await message.reply(f"❗ Gagal mengirim ke admin.\n{error}")
 
 # ============================
-# Admin membalas pesan
+# Admin membalas pesan dari topic LiveChat aktif
 # ============================
-@app.on_message(filters.chat(ADMIN_GROUP_ID) & filters.reply)
+@app.on_message(filters.reply & filters.group)
 async def handle_admin_reply(_, message: Message):
-    replied = message.reply_to_message
+    group_id, topic_id = get_livechat_destination()
+    if group_id is None or topic_id is None:
+        return
+    if message.chat.id != group_id:
+        return
+    if not message.is_topic_message or message.message_thread_id != topic_id:
+        return
 
+    replied = message.reply_to_message
     if not replied or not replied.from_user or not replied.from_user.is_self:
         return
 
-    if replied.message_thread_id != TOPIC_ID:
-        return
-
-    # === Ambil user dari database ===
     user_id = get_user_by_admin_message(replied.id)
-
     if not user_id:
         return await message.reply("⚠️ Data user tidak ditemukan.")
 
     try:
         if message.text:
             await app.send_message(user_id, f"💬 Balasan admin:\n\n{message.text}")
-
         elif message.sticker:
             await app.send_sticker(user_id, message.sticker.file_id)
-
         elif message.photo:
-            await app.send_photo(
-                user_id,
-                message.photo.file_id,
-                caption=message.caption or ""
-            )
-
+            await app.send_photo(user_id, message.photo.file_id, caption=message.caption or "")
         elif message.video:
-            await app.send_video(
-                user_id,
-                message.video.file_id,
-                caption=message.caption or ""
-            )
-
+            await app.send_video(user_id, message.video.file_id, caption=message.caption or "")
         elif message.voice:
-            await app.send_voice(
-                user_id,
-                message.voice.file_id,
-                caption=message.caption or ""
-            )
-
+            await app.send_voice(user_id, message.voice.file_id, caption=message.caption or "")
         elif message.audio:
-            await app.send_audio(
-                user_id,
-                message.audio.file_id,
-                caption=message.caption or ""
-            )
-
+            await app.send_audio(user_id, message.audio.file_id, caption=message.caption or "")
         elif message.document:
-            await app.send_document(
-                user_id,
-                message.document.file_id,
-                caption=message.caption or ""
-            )
-
+            await app.send_document(user_id, message.document.file_id, caption=message.caption or "")
         elif message.animation:
-            await app.send_animation(
-                user_id,
-                message.animation.file_id,
-                caption=message.caption or ""
-            )
-
+            await app.send_animation(user_id, message.animation.file_id, caption=message.caption or "")
         else:
             await message.reply("❗ Jenis pesan ini belum bisa diteruskan ke user.")
-
-    except Exception as e:
-        await message.reply(f"❗ Gagal mengirim ke user.\n{e}")
-
+    except Exception as error:
+        await message.reply(f"❗ Gagal mengirim ke user.\n{error}")
 
 @app.on_message(filters.command("backup"))
 async def cmd_backup(client, message: Message):
-    if getattr(message.from_user, "id", None) != OWNER_ID:
+    if not is_owner(message):
         return
-
-    # Pastikan file DB ada
     if not os.path.exists(DB_PATH):
         return await message.reply("❗ Database tidak ditemukan.")
-
     try:
-        await message.reply_document(
-            document=DB_PATH,
-            caption="📦 Backup database saat ini."
-        )
-    except Exception as e:
-        await message.reply(f"❗ Gagal mengirim backup:\n`{e}`")
-
+        await message.reply_document(document=DB_PATH, caption="📦 Backup database saat ini.")
+    except Exception as error:
+        await message.reply(f"❗ Gagal mengirim backup:\n`{error}`")
 
 @app.on_message(filters.command("restore"))
 async def cmd_restore(client, message: Message):
-    if getattr(message.from_user, "id", None) != OWNER_ID:
+    if not is_owner(message):
         return
-
-    # Harus reply file .db
     if not message.reply_to_message or not message.reply_to_message.document:
         return await message.reply("❗ Balas file `.db` dengan command ini.")
-
     doc = message.reply_to_message.document
-
-    # Hanya file .db
     if not doc.file_name.lower().endswith(".db"):
         return await message.reply("❗ File harus berformat `.db`.")
-
     try:
-        # Unduh dulu
         temp_file = await message.reply_to_message.download(file_name="restore_temp.db")
-
-        # Overwrite database lama
         shutil.copy(temp_file, DB_PATH)
-
         await message.reply(
             "✅ Database berhasil di-restore.\n"
-            "🔄 Silakan *restart bot* untuk menerapkan perubahan.\n"
-            "Gunakan `/reboot` jika ingin restart otomatis."
+            "🔄 Silakan restart bot untuk menerapkan perubahan.\n"
+            "Gunakan /reboot jika ingin restart otomatis."
         )
-
-    except Exception as e:
-        await message.reply(f"❗ Gagal restore:\n`{e}`")
+    except Exception as error:
+        await message.reply(f"❗ Gagal restore:\n`{error}`")
 
 @app.on_message(filters.command("reboot"))
 async def cmd_reboot(client, message: Message):
-    if getattr(message.from_user, "id", None) != OWNER_ID:
+    if not is_owner(message):
         return
-
     await message.reply("🔄 Bot sedang restart...")
-
-    # Restart script menggunakan start.sh
     os.execvp("bash", ["bash", "start.sh"])
 
-# Auto-backup at midnight (00:00) -> sends DB to OWNER
 async def auto_backup_task():
-    await asyncio.sleep(5)  # allow bot to start
+    await asyncio.sleep(5)
     while True:
         now = datetime.now()
-        # next midnight
         tomorrow = now + timedelta(days=1)
         next_midnight = datetime(tomorrow.year, tomorrow.month, tomorrow.day)
         wait = (next_midnight - now).total_seconds()
@@ -283,10 +234,9 @@ async def auto_backup_task():
         try:
             await app.send_document(OWNER_ID, DB_PATH, caption="📦 Auto-backup database (00:00)")
             print("[AUTO BACKUP] sent backup to owner")
-        except Exception as e:
-            print("[AUTO BACKUP ERROR]", e)
-        # loop to next day
-asyncio.get_event_loop().create_task(auto_backup_task())
+        except Exception as error:
+            print("[AUTO BACKUP ERROR]", error)
 
+asyncio.get_event_loop().create_task(auto_backup_task())
 print("🤖 Bot LiveChat aktif...")
 app.run()
