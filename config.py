@@ -3,11 +3,13 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-API_ID = int(os.getenv("API_ID", "22002589"))
-API_HASH = os.getenv("API_HASH", "7238067a3532e1501f726a04cdda9f60")
-BOT_TOKEN = os.getenv("BOT_TOKEN", ":9135112842:AAG9SSsdkL47QcN0rUUN34d_xue7fQQATGw")
-ADMIN_GROUP_ID = int(os.getenv("ADMIN_GROUP_ID", "-1002161668563")
-TOPIC_ID = int(os.getenv("TOPIC_ID", "217532"))
-DB_PATH = os.environ.get("DB_PATH", "tagall.db")
-TARGET_TAGALL_GROUP_ID = int(os.environ.get("TARGET_TAGALL_GROUP_ID", "-1002358617599"))
-OWNER_ID = int(os.getenv("OWNER_ID", "8033557981"))
+API_ID = int(os.getenv("API_ID", "0"))
+API_HASH = os.getenv("API_HASH", "")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+DB_PATH = os.getenv("DB_PATH", "tagall.db")
+
+# Legacy defaults retained for compatibility with older deployments.
+# /setp values saved in SQLite take priority at runtime.
+ADMIN_GROUP_ID = int(os.getenv("ADMIN_GROUP_ID", "0"))
+TOPIC_ID = int(os.getenv("TOPIC_ID", "0"))
