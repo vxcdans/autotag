@@ -4,23 +4,31 @@ import html
 from typing import Dict
 
 from pyrogram import filters
-from pyrogram.types import Message
+from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
 from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait
 
 import database
+from config import ADMIN_GROUP_ID, TOPIC_ID
 
+# ================= CONFIG =================
 MAX_MENTION_TEXT = 10
 MAX_MENTION_MEDIA = 5
-TAGALL_DURATION_SECONDS = 300
-AUTO_CLEAR_SECONDS = 60
+
+TAGALL_DURATION_SECONDS = 300   # auto cancel 5 menit
+AUTO_CLEAR_SECONDS = 60         # auto clear 1 menit
 DELAY_RANGE = (3, 5)
 
+_pending: Dict[int, Dict] = {}
 _running: Dict[int, asyncio.Task] = {}
 app = None
 
+
+# ================= UTIL =================
+
 def esc(t: str) -> str:
     return html.escape(t or "")
+
 
 def make_mention(u) -> str:
     if u.username:
@@ -28,133 +36,190 @@ def make_mention(u) -> str:
     name = u.first_name or u.last_name or str(u.id)
     return f'<a href="tg://user?id={u.id}">{esc(name)}</a>'
 
+
 def keep_original_text(text: str) -> str:
     return esc(text) if text else ""
 
+
+# === PATCH: REMOVE BOT HEADER ===
 def extract_user_text(text: str) -> str:
     if not text:
         return ""
+
+    # Format bot:
+    # 📩 Pesan dari:
+    # Nama: ...
+    # ID: ...
+    #
+    # ISI PESAN USER
     parts = text.split("\n\n", 1)
-    return parts[1].strip() if len(parts) == 2 else text.strip()
+
+    if len(parts) == 2:
+        return parts[1].strip()
+
+    return text.strip()
+
 
 def format_mentions(mentions):
     lines = ["┌ ✨"]
-    lines.extend(f"│ • {mention}" for mention in mentions)
+    for m in mentions:
+        lines.append(f"│ • {m}")
     lines.append("└ ✨")
     return "\n".join(lines)
 
+
 async def gather_members(client, chat_id: int):
     users = []
-    async for member in client.get_chat_members(chat_id):
-        if not member.user.is_bot:
-            users.append(member.user)
+    async for m in client.get_chat_members(chat_id):
+        if not m.user.is_bot:
+            users.append(m.user)
     return users
 
-async def send_status(text: str):
-    group_id, topic_id = database.get_livechat_destination()
-    if group_id is None or topic_id is None:
-        return
-    await app.send_message(group_id, text, message_thread_id=topic_id)
+
+# ================= TIMER =================
 
 async def auto_cancel(gid: int):
     await asyncio.sleep(TAGALL_DURATION_SECONDS)
     if database.is_session_active(gid):
         database.stop_session(gid)
-        await send_status(f"⛔ Tagall otomatis dihentikan setelah 5 menit di grup {gid}.")
+        await app.send_message(
+            ADMIN_GROUP_ID,
+            f"⛔ Tagall AUTO-CANCEL (5 menit) di grup {gid}",
+            message_thread_id=TOPIC_ID
+        )
         asyncio.create_task(auto_clear(gid))
+
 
 async def auto_clear(gid: int):
     await asyncio.sleep(AUTO_CLEAR_SECONDS)
     database.stop_session(gid)
     _running.pop(gid, None)
 
+
+# ================= SEND =================
+
 async def safe_send(target, original: Message, text: str):
     try:
         if original and original.media:
             return await app.copy_message(
-                target, original.chat.id, original.id,
-                caption=text, parse_mode=ParseMode.HTML
+                target,
+                original.chat.id,
+                original.id,
+                caption=text,
+                parse_mode=ParseMode.HTML
             )
         return await app.send_message(
-            target, text, parse_mode=ParseMode.HTML,
+            target,
+            text,
+            parse_mode=ParseMode.HTML,
             disable_web_page_preview=True
         )
-    except FloodWait as error:
-        await asyncio.sleep(error.value + 1)
-    except Exception as error:
-        print("[TAGALL SEND ERROR]", error)
+    except FloodWait as e:
+        await asyncio.sleep(e.value + 1)
+    except Exception:
+        pass
+
+
+# ================= SETUP =================
 
 def setup(client):
     global app
     app = client
 
-    def in_livechat_topic(message: Message) -> bool:
-        group_id, topic_id = database.get_livechat_destination()
-        return (
-            group_id is not None and topic_id is not None
-            and message.chat and message.chat.id == group_id
-            and message.is_topic_message
-            and message.message_thread_id == topic_id
-        )
-
-    @app.on_message(filters.command("cancel"))
-    async def cancel_all(_, message: Message):
-        if not in_livechat_topic(message):
-            return
+    # ================= /cancel =================
+    @app.on_message(filters.chat(ADMIN_GROUP_ID) & filters.command("cancel"))
+    async def cancel_all(_, m: Message):
         for gid, task in list(_running.items()):
             task.cancel()
             database.stop_session(gid)
             asyncio.create_task(auto_clear(gid))
         _running.clear()
-        await message.reply("⛔ Semua tagall dihentikan.")
+        _pending.clear()
+        await m.reply("⛔ Semua tagall dihentikan.")
 
-    @app.on_message(filters.command("tagall"))
-    async def remote_tagall(_, message: Message):
-        if not in_livechat_topic(message):
-            return
-        target_id = database.get_tagall_group_id()
-        if target_id is None:
-            return await message.reply("⚠️ Target belum diatur. Jalankan /setgc di grup target terlebih dahulu.")
+    # ================= /tagall =================
+    @app.on_message(filters.chat(ADMIN_GROUP_ID) & filters.command("tagall"))
+    async def remote_tagall(_, m: Message):
+        if not m.is_topic_message or m.message_thread_id != TOPIC_ID:
+            return await m.reply("🔒 Gunakan /tagall di topic yang ditentukan.")
 
-        if target_id in _running and not _running[target_id].done():
-            return await message.reply("⚠️ Tagall untuk grup target ini masih berjalan.")
+        reply = m.reply_to_message
+        _pending[m.id] = {
+            "text": " ".join(m.text.split()[1:]),
+            "reply_chat": reply.chat.id if reply else None,
+            "reply_id": reply.id if reply else None
+        }
 
-        reply = message.reply_to_message
-        text = " ".join((message.text or "").split()[1:])
+        kb, row = [], []
+        for gid, title in database.list_groups():
+            row.append(
+                InlineKeyboardButton(
+                    title or str(gid),
+                    callback_data=f"tg:{gid}:{m.id}"
+                )
+            )
+            if len(row) == 2:
+                kb.append(row)
+                row = []
+        if row:
+            kb.append(row)
+
+        await m.reply("Pilih grup target:", reply_markup=InlineKeyboardMarkup(kb))
+
+    # ================= CALLBACK =================
+    @app.on_callback_query(filters.regex("^tg:"))
+    async def cb(_, cq):
+        _, gid_s, src_s = cq.data.split(":")
+        gid = int(gid_s)
+        src_id = int(src_s)
+
+        data = _pending.get(src_id)
+        if not data:
+            return await cq.answer("Kadaluarsa", show_alert=True)
+
+        await cq.answer("🚀 Tagall dimulai")
+
+        users = await gather_members(app, gid)
+        if not users:
+            return await app.send_message(cq.from_user.id, "❌ Gagal ambil member")
+
+        database.start_session(gid)
+        _running[gid] = asyncio.create_task(auto_cancel(gid))
+
         original = None
-        if reply:
-            original = reply
+        if data["reply_chat"]:
+            original = await app.get_messages(
+                data["reply_chat"],
+                data["reply_id"]
+            )
 
-        await message.reply("🚀 Tagall dimulai. Target: " + str(target_id))
-        try:
-            users = await gather_members(app, target_id)
-            if not users:
-                return await message.reply("❌ Tidak ada anggota yang dapat diambil dari grup target.")
+        mentions = [make_mention(u) for u in users]
+        per_chunk = MAX_MENTION_MEDIA if original and original.media else MAX_MENTION_TEXT
 
-            database.start_session(target_id)
-            _running[target_id] = asyncio.create_task(auto_cancel(target_id))
+        for i in range(0, len(mentions), per_chunk):
+            if not database.is_session_active(gid):
+                break
 
-            mentions = [make_mention(user) for user in users]
-            per_chunk = MAX_MENTION_MEDIA if original and original.media else MAX_MENTION_TEXT
+            chunk = mentions[i:i + per_chunk]
 
-            for index in range(0, len(mentions), per_chunk):
-                if not database.is_session_active(target_id):
-                    break
-                chunk = mentions[index:index + per_chunk]
-                body = []
-                if original:
-                    clean = extract_user_text(original.caption or original.text)
-                    if clean:
-                        body.append(keep_original_text(clean))
-                if text:
-                    body.append(keep_original_text(text))
-                body.append(format_mentions(chunk))
-                await safe_send(target_id, original, "\n\n".join(filter(None, body)))
-                await asyncio.sleep(random.uniform(*DELAY_RANGE))
+            body = []
+            if original:
+                clean = extract_user_text(original.caption or original.text)
+                body.append(keep_original_text(clean))
 
-            asyncio.create_task(auto_clear(target_id))
-            await send_status(f"✅ Tagall selesai di grup {target_id}.")
-        except Exception as error:
-            database.stop_session(target_id)
-            _running.pop(target_id, None)
-            await message.reply(f"❌ Tagall gagal: {error}")
+            if data["text"]:
+                body.append(keep_original_text(data["text"]))
+
+            body.append(format_mentions(chunk))
+            final = "\n\n".join(filter(None, body))
+
+            await safe_send(gid, original, final)
+            await asyncio.sleep(random.uniform(*DELAY_RANGE))
+
+        asyncio.create_task(auto_clear(gid))
+
+        await app.send_message(
+            ADMIN_GROUP_ID,
+            f"✅ Tagall selesai di grup {gid}",
+            message_thread_id=TOPIC_ID
+        )
